@@ -1,0 +1,14 @@
+# Large data files
+*.pt
+*.npy
+*.npz
+data/processed/
+checkpoints/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# OS
+.DS_Store

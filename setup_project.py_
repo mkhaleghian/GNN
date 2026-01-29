@@ -1,0 +1,1074 @@
+"""
+EV-GNN Complete Project Setup
+
+This script creates the entire project structure and all necessary code files.
+Run this once to set up your project.
+
+Usage:
+    python setup_project.py
+
+Author: EV_GNN Research Project
+"""
+
+import os
+import sys
+
+# ============================================================
+# Configuration
+# ============================================================
+PROJECT_ROOT = os.path.expanduser("~/GNN")
+
+# ============================================================
+# Create Folder Structure
+# ============================================================
+def create_folders():
+    """Create all necessary folders."""
+    folders = [
+        "data/raw",
+        "data/processed/tensors",
+        "data/processed/unified",
+        "data/graphs",
+        "scripts/data",
+        "scripts/training",
+        "checkpoints/tagnn_dynamic",
+        "results/figures",
+        "src",
+    ]
+    
+    print("📁 Creating folder structure...")
+    for folder in folders:
+        path = os.path.join(PROJECT_ROOT, folder)
+        os.makedirs(path, exist_ok=True)
+    print("   ✓ Folders created")
+
+
+# ============================================================
+# Create Scripts
+# ============================================================
+
+PREPROCESS_V3 = '''"""
+EV Charging Data Preprocessing v3
+
+Features:
+- Filter ChargePoint to DC Fast only
+- Aggregate EVSEs to physical station locations
+- Create tensors for GNN training
+
+Usage:
+    python scripts/data/preprocess_v3.py
+"""
+
+import os
+import sys
+import numpy as np
+import pandas as pd
+import torch
+from datetime import datetime
+from pathlib import Path
+
+PROJECT_ROOT = os.environ.get('EV_GNN_ROOT', os.path.expanduser('~/GNN'))
+
+
+def load_raw_data():
+    """Load all provider sheets from Excel file."""
+    excel_path = f"{PROJECT_ROOT}/data/raw/Session Details.xlsx"
+    
+    print(f"Loading data from: {excel_path}")
+    
+    providers = {
+        'ChargePoint': 'ChargePoint',
+        'ZEFNET': 'ZEFNET', 
+        'EV Connect': 'EV Connect',
+        'Electric Era': 'Electric Era',
+        'Kempower': 'Kempower'
+    }
+    
+    all_sessions = []
+    
+    for sheet_name, provider in providers.items():
+        try:
+            df = pd.read_excel(excel_path, sheet_name=sheet_name)
+            df['provider'] = provider
+            all_sessions.append(df)
+            print(f"  ✓ {provider}: {len(df):,} sessions")
+        except Exception as e:
+            print(f"  ✗ {provider}: {e}")
+    
+    return pd.concat(all_sessions, ignore_index=True)
+
+
+def filter_dc_fast_chargepoint(df):
+    """Filter ChargePoint to DC Fast charging only."""
+    print("\\nFiltering ChargePoint to DC Fast only...")
+    
+    before = len(df)
+    non_cp = df[df['provider'] != 'ChargePoint']
+    cp = df[df['provider'] == 'ChargePoint']
+    
+    dc_keywords = ['DC', 'DCFC', 'Fast', 'CCS', 'CHAdeMO']
+    
+    if 'Port Type' in cp.columns:
+        dc_mask = cp['Port Type'].str.contains('|'.join(dc_keywords), case=False, na=False)
+    elif 'Station Name' in cp.columns:
+        dc_mask = cp['Station Name'].str.contains('|'.join(dc_keywords), case=False, na=False)
+    else:
+        dc_mask = pd.Series([True] * len(cp))
+    
+    cp_dc = cp[dc_mask]
+    df_filtered = pd.concat([non_cp, cp_dc], ignore_index=True)
+    
+    print(f"  ChargePoint: {len(cp):,} → {len(cp_dc):,} sessions")
+    print(f"  Total: {before:,} → {len(df_filtered):,} sessions")
+    
+    return df_filtered
+
+
+def standardize_columns(df):
+    """Standardize column names."""
+    column_maps = {
+        'Start Date': 'start_time', 'End Date': 'end_time',
+        'start': 'start_time', 'end': 'end_time',
+        'Start Time': 'start_time', 'End Time': 'end_time',
+        'Energy (kWh)': 'energy_kwh', 'Total kWh': 'energy_kwh',
+        'Station Name': 'station_name', 'name': 'station_name',
+        'Address': 'address', 'City': 'city',
+        'Latitude': 'latitude', 'Longitude': 'longitude',
+        'lat': 'latitude', 'lon': 'longitude', 'lng': 'longitude',
+        'Port Number': 'port_number', 'EVSE ID': 'evse_id',
+    }
+    return df.rename(columns={k: v for k, v in column_maps.items() if k in df.columns})
+
+
+def parse_timestamps(df):
+    """Parse timestamps."""
+    print("\\nParsing timestamps...")
+    for col in ['start_time', 'end_time']:
+        if col in df.columns:
+            df[col] = pd.to_datetime(df[col], errors='coerce')
+    valid = df['start_time'].notna()
+    print(f"  Valid timestamps: {valid.sum():,} / {len(df):,}")
+    return df[valid].copy()
+
+
+def create_station_ids(df):
+    """Create unique station IDs."""
+    print("\\nCreating station IDs...")
+    
+    def get_station_key(row):
+        provider = row['provider']
+        if provider == 'ChargePoint':
+            name = str(row.get('station_name', '')).split(' / ')[0].strip()
+            return f"CP_{name}"
+        elif provider == 'ZEFNET':
+            return f"ZEF_{row.get('station_name', '')}"
+        elif provider == 'EV Connect':
+            return f"EVC_{row.get('station_name', '')}"
+        elif provider == 'Electric Era':
+            return f"EE_{row.get('address', '')}_{row.get('city', '')}"
+        elif provider == 'Kempower':
+            return f"KP_{row.get('address', '')}_{row.get('city', '')}"
+        return f"UNK_{row.name}"
+    
+    df['station_id'] = df.apply(get_station_key, axis=1)
+    df['station_id'] = df['station_id'].str.replace(r'[^\\w\\-]', '_', regex=True)
+    df['station_id'] = df['station_id'].str.replace(r'_+', '_', regex=True).str.strip('_')
+    
+    print(f"  Unique stations: {df['station_id'].nunique()}")
+    return df
+
+
+def create_hourly_tensors(df):
+    """Create hourly session count tensors."""
+    print("\\nCreating hourly tensors...")
+    
+    t_min = df['start_time'].min().floor('H')
+    t_max = df['start_time'].max().ceil('H')
+    hours = pd.date_range(t_min, t_max, freq='H')
+    T = len(hours)
+    
+    stations = sorted(df['station_id'].unique())
+    N = len(stations)
+    station_to_idx = {s: i for i, s in enumerate(stations)}
+    
+    print(f"  Time range: {t_min} to {t_max}")
+    print(f"  Hours: {T:,}, Stations: {N}")
+    
+    Y = np.zeros((T, N), dtype=np.float32)
+    M = np.zeros((T, N), dtype=np.float32)
+    
+    first_session = df.groupby('station_id')['start_time'].min()
+    
+    df['hour'] = df['start_time'].dt.floor('H')
+    counts = df.groupby(['hour', 'station_id']).size()
+    
+    for (hour, station), count in counts.items():
+        if hour in hours and station in station_to_idx:
+            t_idx = hours.get_loc(hour)
+            n_idx = station_to_idx[station]
+            Y[t_idx, n_idx] = count
+    
+    for station, first_time in first_session.items():
+        if station in station_to_idx:
+            n_idx = station_to_idx[station]
+            first_hour = first_time.floor('H')
+            if first_hour in hours:
+                t_start = hours.get_loc(first_hour)
+                M[t_start:, n_idx] = 1.0
+    
+    print(f"  Mask coverage: {M.mean()*100:.1f}%")
+    return Y, M, hours, stations
+
+
+def create_time_features(hours):
+    """Create time features."""
+    print("\\nCreating time features...")
+    features = []
+    for hour in hours:
+        feat = [
+            np.sin(2 * np.pi * hour.hour / 24),
+            np.cos(2 * np.pi * hour.hour / 24),
+            np.sin(2 * np.pi * hour.dayofweek / 7),
+            np.cos(2 * np.pi * hour.dayofweek / 7),
+            float(hour.weekday() >= 5),
+            np.sin(2 * np.pi * hour.month / 12),
+            np.cos(2 * np.pi * hour.month / 12),
+        ]
+        features.append(feat)
+    return np.array(features, dtype=np.float32)
+
+
+def create_station_metadata(df, stations, hours):
+    """Create station metadata."""
+    print("\\nCreating station metadata...")
+    
+    metadata = []
+    reference_time = hours[-1]
+    
+    for station in stations:
+        station_df = df[df['station_id'] == station]
+        first_session = station_df['start_time'].min()
+        age_years = (reference_time - first_session).days / 365.25
+        
+        lat = station_df['latitude'].dropna().iloc[0] if 'latitude' in station_df.columns and station_df['latitude'].notna().any() else np.nan
+        lon = station_df['longitude'].dropna().iloc[0] if 'longitude' in station_df.columns and station_df['longitude'].notna().any() else np.nan
+        
+        n_evses = station_df['port_number'].nunique() if 'port_number' in station_df.columns else 1
+        
+        metadata.append({
+            'station_id': station,
+            'provider': station_df['provider'].iloc[0],
+            'latitude': lat,
+            'longitude': lon,
+            'first_session': first_session,
+            'operational_years': age_years,
+            'num_evses': n_evses,
+            'total_sessions': len(station_df),
+        })
+    
+    return pd.DataFrame(metadata)
+
+
+def build_adjacency(meta_df, threshold_km=15.0, sigma=5.0):
+    """Build adjacency matrix."""
+    print("\\nBuilding adjacency matrix...")
+    from math import radians, sin, cos, sqrt, atan2
+    
+    def haversine(lat1, lon1, lat2, lon2):
+        R = 6371
+        lat1, lon1, lat2, lon2 = map(radians, [lat1, lon1, lat2, lon2])
+        dlat, dlon = lat2 - lat1, lon2 - lon1
+        a = sin(dlat/2)**2 + cos(lat1) * cos(lat2) * sin(dlon/2)**2
+        return 2 * R * atan2(sqrt(a), sqrt(1-a))
+    
+    N = len(meta_df)
+    coords = meta_df[['latitude', 'longitude']].values
+    A_distance = np.zeros((N, N), dtype=np.float32)
+    A_provider = np.zeros((N, N), dtype=np.float32)
+    providers = meta_df['provider'].values
+    
+    for i in range(N):
+        for j in range(i+1, N):
+            if not (np.isnan(coords[i]).any() or np.isnan(coords[j]).any()):
+                d = haversine(coords[i,0], coords[i,1], coords[j,0], coords[j,1])
+                if d < threshold_km:
+                    w = np.exp(-d**2 / (2 * sigma**2))
+                    A_distance[i, j] = A_distance[j, i] = w
+            if providers[i] == providers[j]:
+                A_provider[i, j] = A_provider[j, i] = 1.0
+    
+    print(f"  A_distance edges: {(A_distance > 0).sum()}")
+    print(f"  A_provider edges: {(A_provider > 0).sum()}")
+    return A_distance, A_provider
+
+
+def save_outputs(Y, M, time_features, hours, stations, meta_df, A_distance, A_provider):
+    """Save outputs."""
+    print("\\nSaving outputs...")
+    
+    tensor_path = f"{PROJECT_ROOT}/data/processed/tensors/data.pt"
+    os.makedirs(os.path.dirname(tensor_path), exist_ok=True)
+    torch.save({
+        'Y': torch.from_numpy(Y),
+        'M': torch.from_numpy(M),
+        'time_features': torch.from_numpy(time_features),
+        'hours': hours.tolist(),
+        'stations': stations,
+    }, tensor_path)
+    
+    meta_path = f"{PROJECT_ROOT}/data/processed/unified/station_metadata.csv"
+    os.makedirs(os.path.dirname(meta_path), exist_ok=True)
+    meta_df.to_csv(meta_path, index=False)
+    
+    adj_path = f"{PROJECT_ROOT}/data/graphs/adjacency.pt"
+    os.makedirs(os.path.dirname(adj_path), exist_ok=True)
+    torch.save({
+        'A_distance': torch.from_numpy(A_distance),
+        'A_provider': torch.from_numpy(A_provider),
+    }, adj_path)
+    
+    print(f"  ✓ Saved all outputs")
+
+
+def main():
+    print("=" * 60)
+    print("   EV Charging Data Preprocessing v3")
+    print("=" * 60)
+    
+    df = load_raw_data()
+    df = filter_dc_fast_chargepoint(df)
+    df = standardize_columns(df)
+    df = parse_timestamps(df)
+    df = create_station_ids(df)
+    Y, M, hours, stations = create_hourly_tensors(df)
+    time_features = create_time_features(hours)
+    meta_df = create_station_metadata(df, stations, hours)
+    A_distance, A_provider = build_adjacency(meta_df)
+    save_outputs(Y, M, time_features, hours, stations, meta_df, A_distance, A_provider)
+    
+    print("\\n" + "=" * 60)
+    print("✅ Preprocessing complete!")
+    print(f"   Stations: {len(stations)}, Hours: {len(hours):,}")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+BUILD_ADJACENCY_V2 = '''"""
+Build Meaningful Adjacency Matrices for EV Charging Station GNN
+
+Creates multiple adjacency matrices based on:
+1. Geographic distance
+2. Temporal pattern similarity (correlation)
+3. Similar operational age
+4. Similar demand level
+5. K-nearest neighbors
+
+Usage:
+    python scripts/data/build_adjacency_v2.py
+"""
+
+import os
+import numpy as np
+import pandas as pd
+import torch
+from scipy.stats import pearsonr
+from sklearn.neighbors import NearestNeighbors
+from sklearn.preprocessing import StandardScaler
+from tqdm import tqdm
+
+PROJECT_ROOT = os.environ.get('EV_GNN_ROOT', os.path.expanduser('~/GNN'))
+
+
+def haversine_distance(lat1, lon1, lat2, lon2):
+    from math import radians, sin, cos, sqrt, atan2
+    R = 6371
+    lat1, lon1, lat2, lon2 = map(radians, [lat1, lon1, lat2, lon2])
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    a = sin(dlat/2)**2 + cos(lat1) * cos(lat2) * sin(dlon/2)**2
+    return 2 * R * atan2(sqrt(a), sqrt(1-a))
+
+
+def build_distance_adjacency(meta, threshold_km=20.0, sigma=8.0):
+    print("\\n📍 Building Distance-Based Adjacency...")
+    N = len(meta)
+    coords = meta[['latitude', 'longitude']].values
+    valid = ~np.isnan(coords).any(axis=1)
+    A = np.zeros((N, N), dtype=np.float32)
+    
+    for i in range(N):
+        for j in range(i+1, N):
+            if valid[i] and valid[j]:
+                d = haversine_distance(coords[i,0], coords[i,1], coords[j,0], coords[j,1])
+                if d < threshold_km:
+                    w = np.exp(-d**2 / (2 * sigma**2))
+                    A[i, j] = A[j, i] = w
+    
+    print(f"   Edges: {(A > 0).sum()}")
+    return A
+
+
+def build_age_similarity_adjacency(meta, threshold_years=0.5):
+    print("\\n📅 Building Age-Similarity Adjacency...")
+    N = len(meta)
+    ages = meta['operational_years'].values
+    A = np.zeros((N, N), dtype=np.float32)
+    
+    for i in range(N):
+        for j in range(i+1, N):
+            age_diff = abs(ages[i] - ages[j])
+            if age_diff < threshold_years:
+                w = 1.0 - (age_diff / threshold_years)
+                A[i, j] = A[j, i] = w
+    
+    print(f"   Edges: {(A > 0).sum()}")
+    return A
+
+
+def build_demand_correlation_adjacency(Y, M, min_overlap=100, corr_threshold=0.3):
+    print("\\n📈 Building Demand-Correlation Adjacency...")
+    T, N = Y.shape
+    A = np.zeros((N, N), dtype=np.float32)
+    
+    for i in tqdm(range(N), desc="   Computing correlations"):
+        for j in range(i+1, N):
+            overlap = (M[:, i] > 0) & (M[:, j] > 0)
+            if overlap.sum() >= min_overlap:
+                y_i, y_j = Y[overlap, i], Y[overlap, j]
+                if y_i.std() > 0 and y_j.std() > 0:
+                    corr, _ = pearsonr(y_i, y_j)
+                    if corr > corr_threshold:
+                        A[i, j] = A[j, i] = corr
+    
+    print(f"   Edges: {(A > 0).sum()}")
+    return A
+
+
+def build_demand_level_adjacency(meta, Y, M, n_bins=4):
+    print("\\n📊 Building Demand-Level Adjacency...")
+    N = len(meta)
+    avg_demand = np.zeros(N)
+    for i in range(N):
+        valid = M[:, i] > 0
+        if valid.sum() > 0:
+            avg_demand[i] = Y[valid, i].mean()
+    
+    percentiles = np.percentile(avg_demand[avg_demand > 0], np.linspace(0, 100, n_bins + 1))
+    bins = np.digitize(avg_demand, percentiles[:-1])
+    
+    A = np.zeros((N, N), dtype=np.float32)
+    for i in range(N):
+        for j in range(i+1, N):
+            if bins[i] == bins[j] and avg_demand[i] > 0 and avg_demand[j] > 0:
+                diff = abs(avg_demand[i] - avg_demand[j])
+                max_diff = avg_demand.max() - avg_demand.min()
+                w = 1.0 - (diff / max_diff) if max_diff > 0 else 1.0
+                A[i, j] = A[j, i] = w
+    
+    print(f"   Edges: {(A > 0).sum()}")
+    return A
+
+
+def build_temporal_pattern_adjacency(Y, M, min_hours=500):
+    print("\\n🕐 Building Temporal-Pattern Adjacency...")
+    T, N = Y.shape
+    hours = np.arange(T) % 24
+    
+    hourly_profiles = np.zeros((N, 24))
+    for i in range(N):
+        valid = M[:, i] > 0
+        if valid.sum() >= min_hours:
+            for h in range(24):
+                hour_mask = (hours == h) & valid
+                if hour_mask.sum() > 0:
+                    hourly_profiles[i, h] = Y[hour_mask, i].mean()
+    
+    for i in range(N):
+        if hourly_profiles[i].max() > 0:
+            hourly_profiles[i] /= hourly_profiles[i].max()
+    
+    A = np.zeros((N, N), dtype=np.float32)
+    for i in range(N):
+        for j in range(i+1, N):
+            if hourly_profiles[i].sum() > 0 and hourly_profiles[j].sum() > 0:
+                dot = np.dot(hourly_profiles[i], hourly_profiles[j])
+                norm_i = np.linalg.norm(hourly_profiles[i])
+                norm_j = np.linalg.norm(hourly_profiles[j])
+                if norm_i > 0 and norm_j > 0:
+                    sim = dot / (norm_i * norm_j)
+                    if sim > 0.7:
+                        A[i, j] = A[j, i] = sim
+    
+    print(f"   Edges: {(A > 0).sum()}")
+    return A
+
+
+def build_knn_adjacency(meta, Y, M, k=5):
+    print(f"\\n🔗 Building KNN Adjacency (k={k})...")
+    N = len(meta)
+    
+    lat = meta['latitude'].fillna(meta['latitude'].median()).values
+    lon = meta['longitude'].fillna(meta['longitude'].median()).values
+    age = meta['operational_years'].values
+    
+    avg_demand = np.zeros(N)
+    for i in range(N):
+        valid = M[:, i] > 0
+        if valid.sum() > 0:
+            avg_demand[i] = Y[valid, i].mean()
+    
+    n_evses = meta['num_evses'].values if 'num_evses' in meta.columns else np.ones(N)
+    
+    X = np.stack([lat, lon, age, avg_demand, n_evses], axis=1)
+    X_scaled = StandardScaler().fit_transform(X)
+    
+    knn = NearestNeighbors(n_neighbors=k+1, metric='euclidean')
+    knn.fit(X_scaled)
+    distances, indices = knn.kneighbors(X_scaled)
+    
+    A = np.zeros((N, N), dtype=np.float32)
+    for i in range(N):
+        for j_idx in range(1, k+1):
+            j = indices[i, j_idx]
+            w = np.exp(-distances[i, j_idx])
+            A[i, j] = max(A[i, j], w)
+            A[j, i] = max(A[j, i], w)
+    
+    print(f"   Edges: {(A > 0).sum()}")
+    return A
+
+
+def normalize_adjacency(A, add_self_loops=True):
+    if add_self_loops:
+        A = A + np.eye(A.shape[0])
+    row_sum = A.sum(axis=1, keepdims=True)
+    row_sum[row_sum == 0] = 1
+    return A / row_sum
+
+
+def main():
+    print("=" * 60)
+    print("   Building Meaningful Adjacency Matrices")
+    print("=" * 60)
+    
+    print("\\nLoading data...")
+    data = torch.load(f"{PROJECT_ROOT}/data/processed/tensors/data.pt", weights_only=False)
+    Y = data['Y'].numpy()
+    M = data['M'].numpy()
+    meta = pd.read_csv(f"{PROJECT_ROOT}/data/processed/unified/station_metadata.csv")
+    
+    T, N = Y.shape
+    print(f"Stations: {N}, Time steps: {T}")
+    
+    adjacencies = {}
+    adjacencies['A_distance'] = build_distance_adjacency(meta)
+    adjacencies['A_age'] = build_age_similarity_adjacency(meta)
+    adjacencies['A_correlation'] = build_demand_correlation_adjacency(Y, M)
+    adjacencies['A_demand_level'] = build_demand_level_adjacency(meta, Y, M)
+    adjacencies['A_temporal'] = build_temporal_pattern_adjacency(Y, M)
+    adjacencies['A_knn'] = build_knn_adjacency(meta, Y, M)
+    
+    print("\\n📊 Creating Combined Adjacency...")
+    A_combined = (
+        0.3 * normalize_adjacency(adjacencies['A_distance'], False) +
+        0.2 * normalize_adjacency(adjacencies['A_age'], False) +
+        0.2 * normalize_adjacency(adjacencies['A_correlation'], False) +
+        0.15 * normalize_adjacency(adjacencies['A_temporal'], False) +
+        0.15 * normalize_adjacency(adjacencies['A_knn'], False)
+    )
+    A_combined = normalize_adjacency(A_combined, True)
+    adjacencies['A_combined'] = A_combined
+    
+    print("\\n" + "=" * 60)
+    print("Summary:")
+    for name, A in adjacencies.items():
+        print(f"  {name}: {(A > 0).sum():,} edges")
+    
+    output_path = f"{PROJECT_ROOT}/data/graphs/adjacency_v2.pt"
+    torch.save({k: torch.from_numpy(v) for k, v in adjacencies.items()}, output_path)
+    print(f"\\n✅ Saved to {output_path}")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+TRAIN_DYNAMIC = '''"""
+TA-GNN Dynamic Training Script
+
+Key Innovation: Graph connections are LEARNED dynamically!
+- Cold-start stations find their own "teachers"
+- Attention weights adapt based on node states and ages
+
+Usage:
+    python scripts/training/train_tagnn_dynamic.py --epochs 100
+"""
+
+import os
+import sys
+import argparse
+import json
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from tqdm import tqdm
+import math
+
+PROJECT_ROOT = os.environ.get('EV_GNN_ROOT', os.path.expanduser('~/GNN'))
+
+
+class EVChargingDataset(Dataset):
+    def __init__(self, Y, M, time_features, station_ages, lookback=168, horizon=5, 
+                 mode='train', train_ratio=0.7, val_ratio=0.15):
+        self.Y = torch.FloatTensor(Y)
+        self.M = torch.FloatTensor(M)
+        self.time_features = torch.FloatTensor(time_features)
+        self.lookback, self.horizon = lookback, horizon
+        
+        T, N = Y.shape
+        train_end = int(T * train_ratio)
+        val_end = int(T * (train_ratio + val_ratio))
+        
+        if mode == 'train':
+            self.time_start, self.time_end = lookback, train_end - horizon
+        elif mode == 'val':
+            self.time_start, self.time_end = train_end, val_end - horizon
+        else:
+            self.time_start, self.time_end = val_end, T - horizon
+        
+        self.valid_times = list(range(self.time_start, self.time_end))
+    
+    def __len__(self):
+        return len(self.valid_times)
+    
+    def __getitem__(self, idx):
+        t = self.valid_times[idx]
+        return {
+            'y_hist': self.Y[t-self.lookback:t, :].T,
+            'time_hist': self.time_features[t-self.lookback:t],
+            'y_target': self.Y[t:t+self.horizon, :].T,
+            'm_target': self.M[t:t+self.horizon, :].T,
+        }
+
+
+class HistoryEmbedding(nn.Module):
+    def __init__(self, embed_dim, max_age=5.0):
+        super().__init__()
+        self.embed_dim, self.max_age = embed_dim, max_age
+        freqs = torch.exp(torch.linspace(0, np.log(max_age + 1), embed_dim // 2))
+        self.register_buffer('freq_bands', freqs)
+    
+    def forward(self, age):
+        age_norm = (age / self.max_age).unsqueeze(-1)
+        angles = age_norm * self.freq_bands.unsqueeze(0) * math.pi
+        return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+
+
+class DynamicGraphAttention(nn.Module):
+    def __init__(self, hidden_dim, num_heads=4, dropout=0.1, age_embed_dim=32):
+        super().__init__()
+        self.hidden_dim, self.num_heads = hidden_dim, num_heads
+        self.head_dim = hidden_dim // num_heads
+        
+        self.W_q = nn.Linear(hidden_dim, hidden_dim)
+        self.W_k = nn.Linear(hidden_dim, hidden_dim)
+        self.W_v = nn.Linear(hidden_dim, hidden_dim)
+        
+        self.age_query = nn.Linear(age_embed_dim, num_heads)
+        self.age_key = nn.Linear(age_embed_dim, num_heads)
+        self.age_gate = nn.Parameter(torch.tensor(0.5))
+        
+        self.dropout = nn.Dropout(dropout)
+        self.out_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.layer_norm = nn.LayerNorm(hidden_dim)
+    
+    def forward(self, x, static_adj=None, age_embed=None):
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
+            squeeze = True
+        else:
+            squeeze = False
+        
+        B, N, _ = x.shape
+        H, D = self.num_heads, self.head_dim
+        
+        Q = self.W_q(x).view(B, N, H, D).transpose(1, 2)
+        K = self.W_k(x).view(B, N, H, D).transpose(1, 2)
+        V = self.W_v(x).view(B, N, H, D).transpose(1, 2)
+        
+        attn = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(D)
+        
+        if age_embed is not None:
+            age_q = self.age_query(age_embed)
+            age_k = self.age_key(age_embed)
+            age_attn = torch.matmul(age_q, age_k.T).unsqueeze(0).unsqueeze(0)
+            attn = attn + self.age_gate * age_attn
+        
+        if static_adj is not None:
+            mask = (static_adj == 0).unsqueeze(0).unsqueeze(0)
+            attn = attn.masked_fill(mask, -1e4)
+        
+        attn = F.softmax(attn, dim=-1)
+        attn = self.dropout(attn)
+        
+        out = torch.matmul(attn, V)
+        out = out.transpose(1, 2).contiguous().view(B, N, self.hidden_dim)
+        out = self.out_proj(out)
+        out = self.layer_norm(x + out)
+        
+        if squeeze:
+            out = out.squeeze(0)
+            attn = attn.squeeze(0)
+        
+        return out, attn
+
+
+class TAGNN_Dynamic(nn.Module):
+    def __init__(self, num_nodes, time_feat_dim=7, hidden_dim=64, num_gnn_layers=2,
+                 num_temporal_layers=2, num_heads=4, dropout=0.2, horizon=5,
+                 history_embed_dim=32, max_age=5.0):
+        super().__init__()
+        self.num_nodes, self.hidden_dim, self.horizon = num_nodes, hidden_dim, horizon
+        self.history_embed_dim = history_embed_dim
+        
+        self.input_proj = nn.Sequential(
+            nn.Linear(1 + time_feat_dim, hidden_dim), nn.ReLU(), nn.Dropout(dropout))
+        
+        self.history_embedding = HistoryEmbedding(history_embed_dim, max_age)
+        self.history_proj = nn.Sequential(
+            nn.Linear(hidden_dim + history_embed_dim, hidden_dim), nn.ReLU(), nn.Dropout(dropout))
+        
+        self.gnn_layers = nn.ModuleList([
+            DynamicGraphAttention(hidden_dim, num_heads, dropout, history_embed_dim)
+            for _ in range(num_gnn_layers)])
+        
+        self.gru = nn.GRU(hidden_dim, hidden_dim, num_temporal_layers, batch_first=True,
+                          dropout=dropout if num_temporal_layers > 1 else 0)
+        self.temporal_norm = nn.LayerNorm(hidden_dim)
+        
+        self.output_proj = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim), nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim // 2), nn.ReLU(),
+            nn.Linear(hidden_dim // 2, horizon))
+        
+        self._init_weights()
+    
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+    
+    def forward(self, x, time_features, adj, age_years, return_attention=False):
+        B, T, N = x.shape
+        
+        if time_features.dim() == 2:
+            time_features = time_features.unsqueeze(0).expand(B, -1, -1)
+        
+        x = x.unsqueeze(-1)
+        time_exp = time_features.unsqueeze(2).expand(-1, -1, N, -1)
+        h = torch.cat([x, time_exp], dim=-1)
+        h = self.input_proj(h)
+        
+        age_embed = self.history_embedding(age_years)
+        age_exp = age_embed.unsqueeze(0).unsqueeze(0).expand(B, T, -1, -1)
+        h = torch.cat([h, age_exp], dim=-1)
+        h = self.history_proj(h)
+        
+        h_spatial = h[:, -1, :, :]
+        attention = None
+        for gnn in self.gnn_layers:
+            h_spatial, attention = gnn(h_spatial, adj, age_embed)
+        
+        h_temp = h.permute(0, 2, 1, 3).reshape(B * N, T, self.hidden_dim)
+        h_temp, _ = self.gru(h_temp)
+        h_temp = h_temp[:, -1, :].view(B, N, self.hidden_dim)
+        h_temp = self.temporal_norm(h_temp)
+        
+        h_out = torch.cat([h_spatial, h_temp], dim=-1)
+        pred = self.output_proj(h_out)
+        pred = F.softplus(pred)
+        
+        return (pred, attention) if return_attention else pred
+
+
+class MaskedLoss(nn.Module):
+    def __init__(self, alpha=0.3):
+        super().__init__()
+        self.alpha = alpha
+    
+    def forward(self, pred, target, mask):
+        mae = torch.abs(pred - target)
+        mse = (pred - target) ** 2
+        loss = self.alpha * mae + (1 - self.alpha) * mse
+        return (loss * mask).sum() / (mask.sum() + 1e-8)
+
+
+def train_epoch(model, loader, optimizer, criterion, adj, ages, device):
+    model.train()
+    total_loss = 0
+    
+    for batch in tqdm(loader, desc="Training"):
+        y_hist = batch['y_hist'].to(device).transpose(1, 2)
+        time_hist = batch['time_hist'].to(device)
+        y_target = batch['y_target'].to(device)
+        m_target = batch['m_target'].to(device)
+        
+        optimizer.zero_grad()
+        pred = model(y_hist, time_hist, adj, ages)
+        loss = criterion(pred, y_target, m_target)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        total_loss += loss.item()
+    
+    return total_loss / len(loader)
+
+
+def validate(model, loader, criterion, adj, ages, device):
+    model.eval()
+    total_loss = 0
+    all_p, all_t, all_m = [], [], []
+    
+    with torch.no_grad():
+        for batch in loader:
+            y_hist = batch['y_hist'].to(device).transpose(1, 2)
+            time_hist = batch['time_hist'].to(device)
+            y_target = batch['y_target'].to(device)
+            m_target = batch['m_target'].to(device)
+            
+            pred = model(y_hist, time_hist, adj, ages)
+            loss = criterion(pred, y_target, m_target)
+            total_loss += loss.item()
+            
+            all_p.append(pred.cpu())
+            all_t.append(y_target.cpu())
+            all_m.append(m_target.cpu())
+    
+    p = torch.cat(all_p)
+    t = torch.cat(all_t)
+    m = torch.cat(all_m)
+    
+    pf, tf = p[m > 0].numpy(), t[m > 0].numpy()
+    mae = np.mean(np.abs(pf - tf))
+    rmse = np.sqrt(np.mean((pf - tf) ** 2))
+    
+    return {'loss': total_loss / len(loader), 'mae': mae, 'rmse': rmse}
+
+
+def evaluate_by_age(model, loader, adj, ages, device):
+    model.eval()
+    bins = {'cold_start': (0, 0.25), 'new': (0.25, 1.0), 'established': (1.0, 2.0), 'mature': (2.0, 100)}
+    ages_np = ages.cpu().numpy()
+    results = {k: {'p': [], 't': [], 'm': []} for k in bins}
+    
+    with torch.no_grad():
+        for batch in loader:
+            y_hist = batch['y_hist'].to(device).transpose(1, 2)
+            time_hist = batch['time_hist'].to(device)
+            y_target = batch['y_target'].to(device)
+            m_target = batch['m_target'].to(device)
+            
+            pred = model(y_hist, time_hist, adj, ages)
+            
+            for name, (lo, hi) in bins.items():
+                idx = np.where((ages_np >= lo) & (ages_np < hi))[0]
+                if len(idx) > 0:
+                    results[name]['p'].append(pred[:, idx].cpu())
+                    results[name]['t'].append(y_target[:, idx].cpu())
+                    results[name]['m'].append(m_target[:, idx].cpu())
+    
+    metrics = {}
+    for name, data in results.items():
+        if data['p']:
+            p = torch.cat(data['p'])
+            t = torch.cat(data['t'])
+            m = torch.cat(data['m'])
+            pf, tf = p[m > 0].numpy(), t[m > 0].numpy()
+            if len(pf) > 0:
+                metrics[f'{name}_mae'] = float(np.mean(np.abs(pf - tf)))
+                metrics[f'{name}_rmse'] = float(np.sqrt(np.mean((pf - tf) ** 2)))
+                metrics[f'{name}_count'] = len(pf)
+    
+    return metrics
+
+
+def main(args):
+    print("=" * 60)
+    print("   TA-GNN DYNAMIC Training")
+    print("=" * 60)
+    
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"\\nDevice: {device}")
+    
+    # Load data
+    data = torch.load(f"{PROJECT_ROOT}/data/processed/tensors/data.pt", weights_only=False)
+    Y, M = data['Y'].numpy(), data['M'].numpy()
+    time_features = data['time_features'].numpy()
+    
+    adj_data = torch.load(f"{PROJECT_ROOT}/data/graphs/adjacency_v2.pt", weights_only=False)
+    A = adj_data['A_combined'].float().to(device)
+    
+    meta = pd.read_csv(f"{PROJECT_ROOT}/data/processed/unified/station_metadata.csv")
+    ages = torch.FloatTensor(meta['operational_years'].values).to(device)
+    
+    T, N = Y.shape
+    print(f"Data: T={T:,}, N={N}")
+    print(f"Graph edges: {(A > 0).sum().item():,}")
+    
+    # Datasets
+    train_ds = EVChargingDataset(Y, M, time_features, ages.cpu().numpy(), args.lookback, args.horizon, 'train')
+    val_ds = EVChargingDataset(Y, M, time_features, ages.cpu().numpy(), args.lookback, args.horizon, 'val')
+    test_ds = EVChargingDataset(Y, M, time_features, ages.cpu().numpy(), args.lookback, args.horizon, 'test')
+    
+    train_loader = DataLoader(train_ds, args.batch_size, shuffle=True)
+    val_loader = DataLoader(val_ds, args.batch_size)
+    test_loader = DataLoader(test_ds, args.batch_size)
+    
+    print(f"Train: {len(train_ds)}, Val: {len(val_ds)}, Test: {len(test_ds)}")
+    
+    # Model
+    model = TAGNN_Dynamic(
+        num_nodes=N, time_feat_dim=time_features.shape[1], hidden_dim=args.hidden_dim,
+        num_gnn_layers=args.num_gnn_layers, num_temporal_layers=args.num_temporal_layers,
+        num_heads=args.num_heads, dropout=args.dropout, horizon=args.horizon,
+        max_age=ages.max().item() + 0.5
+    ).to(device)
+    
+    print(f"Parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+    
+    # Training
+    criterion = MaskedLoss()
+    optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    
+    def lr_lambda(e):
+        warmup = 10
+        if e < warmup:
+            return (e + 1) / warmup
+        return 0.5 * (1 + np.cos(np.pi * (e - warmup) / (args.epochs - warmup)))
+    
+    scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    
+    ckpt_dir = f"{PROJECT_ROOT}/checkpoints/tagnn_dynamic"
+    os.makedirs(ckpt_dir, exist_ok=True)
+    
+    best_mae = float('inf')
+    patience = 0
+    
+    print("\\nTraining...")
+    for epoch in range(args.epochs):
+        train_loss = train_epoch(model, train_loader, optimizer, criterion, A, ages, device)
+        val_metrics = validate(model, val_loader, criterion, A, ages, device)
+        scheduler.step()
+        
+        lr = optimizer.param_groups[0]['lr']
+        print(f"Epoch {epoch+1:3d}/{args.epochs} | Train: {train_loss:.4f} | "
+              f"Val MAE: {val_metrics['mae']:.4f} | LR: {lr:.6f}")
+        
+        if val_metrics['mae'] < best_mae - 0.001:
+            best_mae = val_metrics['mae']
+            patience = 0
+            torch.save({'epoch': epoch, 'model': model.state_dict(), 'mae': best_mae},
+                       f"{ckpt_dir}/best_model.pt")
+            print(f"  ✓ Saved (MAE: {best_mae:.4f})")
+        else:
+            patience += 1
+        
+        if patience >= args.patience:
+            print(f"\\n⚠️ Early stopping at epoch {epoch+1}")
+            break
+    
+    # Final evaluation
+    print("\\n" + "=" * 60)
+    ckpt = torch.load(f"{ckpt_dir}/best_model.pt", weights_only=False)
+    model.load_state_dict(ckpt['model'])
+    
+    test_metrics = validate(model, test_loader, criterion, A, ages, device)
+    print(f"\\n📊 Test Results:")
+    print(f"   MAE:  {test_metrics['mae']:.4f}")
+    print(f"   RMSE: {test_metrics['rmse']:.4f}")
+    
+    print("\\n📊 Age-Stratified Results:")
+    age_metrics = evaluate_by_age(model, test_loader, A, ages, device)
+    for g in ['cold_start', 'new', 'established', 'mature']:
+        if f'{g}_mae' in age_metrics:
+            print(f"   {g}: MAE={age_metrics[f'{g}_mae']:.4f}")
+    
+    print(f"\\n✅ Done! Results saved to {ckpt_dir}/")
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--lookback', type=int, default=168)
+    p.add_argument('--horizon', type=int, default=5)
+    p.add_argument('--hidden_dim', type=int, default=64)
+    p.add_argument('--num_gnn_layers', type=int, default=2)
+    p.add_argument('--num_temporal_layers', type=int, default=2)
+    p.add_argument('--num_heads', type=int, default=4)
+    p.add_argument('--dropout', type=float, default=0.2)
+    p.add_argument('--epochs', type=int, default=100)
+    p.add_argument('--batch_size', type=int, default=32)
+    p.add_argument('--lr', type=float, default=0.0005)
+    p.add_argument('--weight_decay', type=float, default=0.01)
+    p.add_argument('--patience', type=int, default=25)
+    p.add_argument('--seed', type=int, default=42)
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    main(args)
+'''
+
+
+def create_scripts():
+    """Create all Python scripts."""
+    scripts = {
+        'scripts/data/preprocess_v3.py': PREPROCESS_V3,
+        'scripts/data/build_adjacency_v2.py': BUILD_ADJACENCY_V2,
+        'scripts/training/train_tagnn_dynamic.py': TRAIN_DYNAMIC,
+    }
+    
+    print("\n📝 Creating scripts...")
+    for path, content in scripts.items():
+        full_path = os.path.join(PROJECT_ROOT, path)
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        with open(full_path, 'w') as f:
+            f.write(content)
+        print(f"   ✓ {path}")
+
+
+# ============================================================
+# Main
+# ============================================================
+def main():
+    print("=" * 60)
+    print("   EV-GNN Project Setup")
+    print("=" * 60)
+    
+    create_folders()
+    create_scripts()
+    
+    print("\n" + "=" * 60)
+    print("✅ Setup complete!")
+    print("=" * 60)
+    print(f"\nProject root: {PROJECT_ROOT}")
+    print("\n📋 Next steps:")
+    print("   1. Upload 'Session Details.xlsx' to ~/GNN/data/raw/")
+    print("   2. Run: python scripts/data/preprocess_v3.py")
+    print("   3. Run: python scripts/data/build_adjacency_v2.py")
+    print("   4. Run: python scripts/training/train_tagnn_dynamic.py --epochs 100")
+
+
+if __name__ == "__main__":
+    main()

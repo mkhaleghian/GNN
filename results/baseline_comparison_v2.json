@@ -1,0 +1,67 @@
+{
+  "Historical Average": {
+    "overall_mae": 0.14188171923160553,
+    "overall_rmse": 0.3589843809604645,
+    "overall_count": 2442790,
+    "cold_start_window_mae": 0.06141287088394165,
+    "cold_start_window_rmse": 0.19025631248950958,
+    "cold_start_window_count": 15235,
+    "post_cold_start_mae": 0.14238673448562622,
+    "post_cold_start_rmse": 0.359793484210968,
+    "post_cold_start_count": 2427555
+  },
+  "Last Value": {
+    "overall_mae": 0.14122827351093292,
+    "overall_rmse": 0.4952763020992279,
+    "overall_count": 2442790,
+    "cold_start_window_mae": 0.06819822639226913,
+    "cold_start_window_rmse": 0.2636493742465973,
+    "cold_start_window_count": 15235,
+    "post_cold_start_mae": 0.1416865885257721,
+    "post_cold_start_rmse": 0.4963887929916382,
+    "post_cold_start_count": 2427555
+  },
+  "LSTM-only": {
+    "overall_mae": 0.12079131603240967,
+    "overall_rmse": 0.3563694655895233,
+    "overall_count": 2442790,
+    "cold_start_window_mae": 0.06135907024145126,
+    "cold_start_window_rmse": 0.1883247047662735,
+    "cold_start_window_count": 15235,
+    "post_cold_start_mae": 0.12116429954767227,
+    "post_cold_start_rmse": 0.35717451572418213,
+    "post_cold_start_count": 2427555
+  },
+  "Static GCN": {
+    "overall_mae": 0.12395205348730087,
+    "overall_rmse": 0.3517875075340271,
+    "overall_count": 2442790,
+    "cold_start_window_mae": 0.06209924817085266,
+    "cold_start_window_rmse": 0.1880241483449936,
+    "cold_start_window_count": 15235,
+    "post_cold_start_mae": 0.1243402287364006,
+    "post_cold_start_rmse": 0.3525751829147339,
+    "post_cold_start_count": 2427555
+  },
+  "Static GAT": {
+    "overall_mae": 0.11754745244979858,
+    "overall_rmse": 0.3554654121398926,
+    "overall_count": 2442790,
+    "cold_start_window_mae": 0.05847296118736267,
+    "cold_start_window_rmse": 0.18825946748256683,
+    "cold_start_window_count": 15235,
+    "post_cold_start_mae": 0.11791819334030151,
+    "post_cold_start_rmse": 0.3562670350074768,
+    "post_cold_start_count": 2427555
+  },
+  "TA-GNN v2 (Ours)": {
+    "overall_mae": 1.0166898965835571,
+    "overall_rmse": 1.064063549041748,
+    "cold_start_window_mae": 0.9872282147407532,
+    "cold_start_window_rmse": 1.0047192573547363,
+    "cold_start_window_count": 15235,
+    "post_cold_start_mae": 1.01687490940094,
+    "post_cold_start_rmse": 1.0644255876541138,
+    "post_cold_start_count": 2427555
+  }
+}
