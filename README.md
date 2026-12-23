@@ -13,7 +13,7 @@ Spatiotemporal forecasting with graph neural networks typically assumes all node
 2. **Monotonic age-gated fusion** that smoothly interpolates between spatial transfer (for new stations) and temporal pattern learning (for mature stations)
 3. **Hurdle architecture** for zero-inflated demand prediction
 
-On a multi-provider EV charging dataset spanning 118 stations over 7 years, TA-GNN achieves **28.5% improvement** over neural baselines on cold-start positive demand prediction.
+On a multi-provider EV charging dataset spanning 118 stations over 7 years, TA-GNN reduces error on cold-start positive demand by **28.5%** relative to the strongest baseline (LSTM-Hurdle).
 
 ## Key Features
 
@@ -167,19 +167,22 @@ Our dataset combines session-level EV charging data from multiple providers:
 
 | Model | Overall MAE | Pos-MAE | CS-Pos MAE | AUPRC |
 |-------|-------------|---------|------------|-------|
-| Historical Avg | 0.142 | 1.821 | 0.412 | 0.182 |
-| GRU | 0.098 | 0.724 | 0.362 | 0.231 |
-| GCN | 0.095 | 0.698 | 0.341 | 0.263 |
-| STGCN | 0.091 | 0.642 | 0.328 | 0.248 |
-| **TA-GNN** | **0.087** | **0.555** | **0.259** | 0.242 |
+| Historical Average | 0.142 | 1.130 | 0.941 | 0.202 |
+| Last Value | **0.141** | 1.159 | 0.931 | 0.080 |
+| LSTM-Hurdle | 0.485 | **0.551** | 0.362 | 0.221 |
+| GCN-Hurdle | 0.430 | 0.590 | 0.474 | **0.263** |
+| GAT-Hurdle | 0.441 | 0.574 | 0.437 | 0.262 |
+| **TA-GNN (ours)** | 0.467 | 0.555 | **0.259** | 0.242 |
 
-**TA-GNN achieves 28.5% improvement on CS-Pos MAE** (cold-start positive demand prediction).
+Bold marks the best value in each column. Pos-MAE covers hours with nonzero demand. CS-Pos MAE covers nonzero-demand hours in a station's first 14 days (562 station-hours). Values come from `results/baseline_comparison_v4.json`.
+
+**TA-GNN reduces CS-Pos MAE by 28.5% relative to LSTM-Hurdle**, the strongest baseline on that metric. Other models score better on overall MAE, Pos-MAE, and AUPRC.
 
 ### Learned Gate Behavior
 
 The age-gated fusion learns interpretable behavior:
-- **Cold-start stations** (age < 14 days): gate ≈ 0.31 → relies on spatial transfer
-- **Mature stations** (age > 2 years): gate ≈ 0.78 → relies on temporal patterns
+- **Cold-start stations** (age < 14 days): gate ≈ 0.34 → relies on spatial transfer
+- **Mature stations** (age > 1 year): gate ≈ 0.85 → relies on temporal patterns
 
 ## Acknowledgments
 
