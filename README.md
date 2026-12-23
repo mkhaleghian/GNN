@@ -2,9 +2,8 @@
 
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0+](https://img.shields.io/badge/pytorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Official implementation of **"Cold-Start Spatiotemporal Forecasting via Temporal-Adaptive Graph Neural Networks"** (ICML 2026 Submission).
+Official implementation of **"Cold-Start Spatiotemporal Forecasting via Temporal-Adaptive Graph Neural Networks"**.
 
 ## Abstract
 
@@ -182,26 +181,10 @@ The age-gated fusion learns interpretable behavior:
 - **Cold-start stations** (age < 14 days): gate ≈ 0.31 → relies on spatial transfer
 - **Mature stations** (age > 2 years): gate ≈ 0.78 → relies on temporal patterns
 
-## Citation
-
-```bibtex
-@inproceedings{tagnn2026,
-  title={Cold-Start Spatiotemporal Forecasting via Temporal-Adaptive Graph Neural Networks},
-  author={[Authors]},
-  booktitle={International Conference on Machine Learning (ICML)},
-  year={2026}
-}
-```
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
 ## Acknowledgments
 
 - EV charging data providers: ChargePoint, ZEFNET, EV Connect, Electric Era, Kempower
-- This research was supported by [funding sources]
 
 ## Contact
 
-For questions or issues, please open a GitHub issue or contact [your email].
+For questions or issues, please open a GitHub issue or contact Mehdi Khaleghian at mehdi-khaleghian@utc.edu.
